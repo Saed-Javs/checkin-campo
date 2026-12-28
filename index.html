@@ -102,6 +102,10 @@
   .msg { border-radius: 10px; padding: .8rem 1rem; margin-top: 1rem; font-size: .95rem; }
   .msg.aviso { background: var(--aviso-bg); }
   .msg.erro { background: var(--erro-bg); }
+  .recusados { background: var(--erro-bg); border-radius: 10px; padding: .9rem 1rem; margin: 1rem 0; font-size: .95rem; }
+  .recusados ul { margin: .5rem 0 .8rem; padding-left: 1.1rem; }
+  .recusados li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+  .recusados .botoes { display: flex; flex-wrap: wrap; gap: .5rem; }
 
   /* Botão principal fixo embaixo, ao alcance do polegar */
   .acao {
@@ -213,6 +217,16 @@
 
   <section id="abaRegistrar">
 
+    <div id="recusados" class="recusados hidden">
+      <strong id="recTitulo"></strong>
+      <ul id="recLista"></ul>
+      <div class="botoes">
+        <button class="btn-peq" id="recTentar" type="button">Tentar de novo</button>
+        <button class="btn-peq" id="recCopiar" type="button">Copiar dados</button>
+        <button class="btn-peq" id="recDescartar" type="button">Descartar</button>
+      </div>
+    </div>
+
   <section class="estado" id="estado" aria-live="polite">
     <h1 id="estadoTitulo">Nenhum check-in aberto</h1>
     <p class="muted" id="estadoDetalhe">Preencha os dados e faça o check-in ao chegar.</p>
@@ -310,10 +324,11 @@ const GPS_ESTAVEL_OK_MS = 8000;    // com precisão aceitável (≤ 50 m), para 
    ========================================================= */
 const store = {
   get(k, padrao) { try { const v = localStorage.getItem(k); return v === null ? padrao : JSON.parse(v); } catch { return padrao; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }, // false = não guardou
   del(k) { try { localStorage.removeItem(k); } catch {} },
 };
-// sessao: {nome, pin} | aberto: {id, hora, cliente, kmInicial} | fila: [payload] | histCache: {quando, dias, itens}
+const MSG_SEM_ESPACO = 'O celular não conseguiu guardar o registro (memória cheia?). Libere espaço e tente de novo.';
+// recusados: [payload + erro] | sessao: {nome, pin} | aberto: {id, hora, cliente, kmInicial} | fila: [payload] | histCache: {quando, dias, itens}
 
 const $ = id => document.getElementById(id);
 const fmtHora = iso => new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -457,27 +472,65 @@ function pintarGPS(estado, precisao) {
    Fila offline — envia na ordem; só remove quando o servidor responde
    ========================================================= */
 let enviando = false;
+let pinRecusado = false; // true = para o reenvio automático até entrar de novo (não fica insistindo com PIN errado)
+
+const idDoItem = f => f.dados && f.dados.id;
+
+// Tira UM item da fila, sempre relendo o que está guardado agora. Durante o envio
+// podem ter entrado registros novos; regravar uma cópia antiga apagaria esses registros.
+function tirarDaFila(item) {
+  const fila = store.get('fila', []);
+  const pos = fila.findIndex(f => idDoItem(f) === idDoItem(item));
+  if (pos >= 0) fila.splice(pos, 1);
+  store.set('fila', fila);
+}
+
 async function enviarFila() {
   if (enviando) return;
   enviando = true;
   let enviouAlgo = false;
+  const semAcesso = new Set(); // usuários com PIN recusado: os registros deles esperam, os dos outros seguem
   try {
-    let fila = store.get('fila', []);
-    while (fila.length) {
-      const item = fila[0];
+    while (true) {
+      const item = store.get('fila', []).find(f => !semAcesso.has(f.cred?.nome));
+      if (!item) break;
+      // Se o PIN mudou e o vendedor já entrou de novo, usa o PIN atual, não o que estava guardado no registro.
+      const sessao = store.get('sessao');
+      const cred = sessao && sessao.nome === item.cred?.nome ? sessao : item.cred;
       let resp;
-      try { resp = await chamar(item.acao, item.dados, item.cred); }
+      try { resp = await chamar(item.acao, item.dados, cred); }
       catch { break; } // sem rede: tenta depois
 
-      if (!resp.ok && (resp.temporario || resp.auth === false)) {
-        if (resp.auth === false) mostrarMsg('erro', 'Seu PIN não é mais aceito. Toque em "Trocar usuário" e entre de novo. Os registros continuam guardados.');
+      if (!resp.ok && resp.auth === false) {
+        semAcesso.add(item.cred?.nome);
+        const atual = store.get('sessao');
+        if (atual && atual.nome === item.cred?.nome) {
+          pinRecusado = true;
+          mostrarMsg('erro', 'Seu PIN não é mais aceito. Toque em "Trocar usuário" e entre de novo. Os registros continuam guardados.');
+        } else {
+          mostrarMsg('aviso', 'Há registros de ' + (item.cred?.nome || 'outro usuário') + ' guardados neste celular. Para enviar, essa pessoa precisa entrar de novo.');
+        }
+        continue;
+      }
+      if (!resp.ok && resp.temporario) {
+        if (resp.bloqueado) mostrarMsg('aviso', resp.erro + ' Os registros continuam guardados.');
         break;
       }
-      fila.shift(); store.set('fila', fila);
+
+      // Recusado de vez: guarda à parte ANTES de tirar da fila, para nunca perder os dados.
+      if (!resp.ok) {
+        const rec = store.get('recusados', []);
+        rec.push({ ...item, erro: resp.erro || 'Motivo não informado.' });
+        if (!store.set('recusados', rec)) break;
+      }
+      tirarDaFila(item);
       enviouAlgo = true;
       if (!resp.ok) {
-        mostrarMsg('erro', 'A planilha recusou um registro: ' + resp.erro);
+        mostrarMsg('erro', 'A planilha recusou um registro: ' + resp.erro + ' Ele continua guardado neste celular.');
+        const ab = store.get('aberto');
         if (resp.aberto) { store.set('aberto', resp.aberto); render(); }
+        else if (item.acao === 'checkin' && ab && ab.id === item.dados.id) { store.del('aberto'); render(); }
+        pintarRecusados();
       }
     }
   } finally {
@@ -487,20 +540,75 @@ async function enviarFila() {
   }
 }
 
+// Devolve false se o celular não conseguiu guardar (ex.: memória cheia).
 function enfileirar(acao, dados) {
   const fila = store.get('fila', []);
   fila.push({ acao, dados, cred: store.get('sessao') }); // envia com o usuário que registrou
-  store.set('fila', fila);
+  if (!store.set('fila', fila)) return false;
   pintarSync();
   enviarFila();
+  return true;
 }
 
 function pintarSync() {
-  const n = store.get('fila', []).length, el = $('sync');
+  const n = store.get('fila', []).length, rec = store.get('recusados', []).length, el = $('sync');
   el.classList.remove('pendente', 'offline');
   if (!navigator.onLine) { el.classList.add('offline'); el.textContent = n ? `Sem internet, ${n} aguardando` : 'Sem internet'; }
   else if (n) { el.classList.add('pendente'); el.textContent = n === 1 ? '1 registro enviando' : `${n} registros enviando`; }
+  else if (rec) { el.classList.add('pendente'); el.textContent = rec === 1 ? '1 registro recusado' : `${rec} registros recusados`; }
   else el.textContent = 'Tudo enviado';
+}
+
+/* ---------- Registros recusados pela planilha: ficam no celular até alguém resolver ---------- */
+const NOME_ACAO = { checkin: 'Check-in', checkout: 'Check-out', editar: 'Edição', observacao: 'Observação' };
+
+function descreverRecusado(f) {
+  const d = f.dados || {}, c = d.campos || {};
+  return [NOME_ACAO[f.acao] || f.acao, c.Cliente, d.hora ? fmtDiaHora(d.hora) : ''].filter(Boolean).join(', ');
+}
+
+function pintarRecusados() {
+  const rec = store.get('recusados', []);
+  $('recusados').classList.toggle('hidden', !rec.length);
+  if (!rec.length) return;
+  $('recTitulo').textContent = rec.length === 1 ? '1 registro não entrou na planilha' : `${rec.length} registros não entraram na planilha`;
+  $('recLista').replaceChildren(...rec.map(f => el('li', null, descreverRecusado(f) + ': ' + f.erro)));
+}
+
+function tentarRecusados() {
+  const rec = store.get('recusados', []);
+  if (!rec.length) return;
+  const fila = store.get('fila', []);
+  rec.forEach(({ erro, ...item }) => fila.push(item));
+  if (!store.set('fila', fila)) { mostrarMsg('erro', MSG_SEM_ESPACO); return; }
+  store.del('recusados');
+  mostrarMsg();
+  pintarRecusados(); pintarSync();
+  enviarFila().then(sincronizarEstado);
+}
+
+// Texto para mandar ao escritório. O PIN nunca entra aqui.
+async function copiarRecusados() {
+  const texto = store.get('recusados', []).map(f => {
+    const { gps, campos, ...d } = f.dados || {};
+    return [
+      'Vendedor: ' + (f.cred?.nome || ''),
+      'Tipo: ' + (NOME_ACAO[f.acao] || f.acao),
+      'Hora: ' + (d.hora ? new Date(d.hora).toLocaleString('pt-BR') : ''),
+      gps ? 'GPS: ' + gps.lat.toFixed(6) + ', ' + gps.lng.toFixed(6) + ' (± ' + Math.round(gps.precisao) + ' m)' : '',
+      ...Object.entries(campos || {}).filter(([, v]) => v !== '').map(([k, v]) => k + ': ' + v),
+      d.texto ? 'Observação: ' + d.texto : '',
+      'ID: ' + (d.idCheckin || d.id || ''),
+      'Motivo: ' + f.erro,
+    ].filter(Boolean).join('\n');
+  }).join('\n\n');
+  try { await navigator.clipboard.writeText(texto); mostrarMsg('aviso', 'Dados copiados. Cole numa mensagem para o escritório.'); }
+  catch { mostrarMsg('erro', 'Não consegui copiar. Tire um print desta tela.'); }
+}
+
+function descartarRecusados() {
+  if (!confirm('Apagar deste celular os registros recusados? Isso não pode ser desfeito. Copie os dados antes, se o escritório ainda não os recebeu.')) return;
+  store.del('recusados'); mostrarMsg(); pintarRecusados(); pintarSync();
 }
 
 /* =========================================================
@@ -714,7 +822,9 @@ function salvarDetalhe() {
     const ab = store.get('aberto');
     if (ab && ab.id === r.id) { store.set('aberto', { ...ab, cliente: campos.Cliente }); render(); }
   }
-  enfileirar('editar', { id: novoId(), idCheckin: r.id, campos, texto, hora: new Date().toISOString() });
+  if (!enfileirar('editar', { id: novoId(), idCheckin: r.id, campos, texto, hora: new Date().toISOString() })) {
+    msg.className = 'msg erro'; msg.textContent = MSG_SEM_ESPACO; return;
+  }
   fecharDetalhe();
   pintarHistorico();
 }
@@ -771,6 +881,7 @@ function render() {
     montarFormulario(CAMPOS.checkin);
   }
   pintarSync();
+  pintarRecusados();
 }
 
 function mostrarMsg(tipo, texto) {
@@ -838,19 +949,22 @@ async function acaoPrincipal() {
     lat: pos.coords.latitude, lng: pos.coords.longitude, precisao: prec,
     hora: new Date(pos.timestamp).toISOString(),  // momento exato da leitura do GPS
     leituras: pos.leituras,
+    idadeS: Math.round(idadeLeitura(pos) / 1000), // idade real, mesmo com o relógio do celular errado
   };
 
+  let guardou;
   if (tipo === 'checkin') {
     const id = novoId();
-    enfileirar('checkin', { id, hora, gps, campos });
-    store.set('aberto', { id, hora, cliente: campos.Cliente || '', kmInicial: typeof campos.KM_Inicial === 'number' ? campos.KM_Inicial : null });
+    guardou = enfileirar('checkin', { id, hora, gps, campos });
+    if (guardou) store.set('aberto', { id, hora, cliente: campos.Cliente || '', kmInicial: typeof campos.KM_Inicial === 'number' ? campos.KM_Inicial : null });
   } else {
     const id = novoId();
-    enfileirar('checkout', { id, idCheckin: aberto.id, hora, gps, campos });
-    store.del('aberto');
+    guardou = enfileirar('checkout', { id, idCheckin: aberto.id, hora, gps, campos });
+    if (guardou) store.del('aberto');
   }
 
   btn.disabled = false;
+  if (!guardou) { mostrarMsg('erro', MSG_SEM_ESPACO); return; } // não limpa o que foi digitado
   render();
   if (!navigator.onLine) mostrarMsg('aviso', 'Registrado no celular. Vai para a planilha assim que tiver internet.');
 }
@@ -858,13 +972,17 @@ async function acaoPrincipal() {
 async function sincronizarEstado() {
   // Só confia no servidor quando não há nada local esperando envio.
   if (!navigator.onLine || store.get('fila', []).length) return;
+  const antes = JSON.stringify(store.get('aberto', null));
   try {
     const r = await chamar('status');
+    // Se o vendedor registrou algo enquanto a resposta vinha, ela já está velha: ignora.
+    if (store.get('fila', []).length || JSON.stringify(store.get('aberto', null)) !== antes) return;
     if (r.ok) {
       const local = store.get('aberto');
       if (r.aberto) store.set('aberto', { ...r.aberto, kmInicial: local?.id === r.aberto.id ? local.kmInicial : null });
       else store.del('aberto');
-      render();
+      // Só redesenha se mudou algo, para não apagar o que está sendo digitado.
+      if (local?.id !== r.aberto?.id || (local && local.cliente !== r.aberto.cliente)) render();
     } else if (r.auth === false) {
       mostrarMsg('erro', 'Seu PIN não é mais aceito. Toque em "Trocar usuário" e entre de novo.');
     }
@@ -883,10 +1001,11 @@ $('formLogin').addEventListener('submit', async ev => {
     const r = await chamar('login');
     if (!r.ok) throw new Error(r.erro);
     store.set('sessao', { nome: r.vendedor, pin });
-    render(); aquecerGPS(); sincronizarEstado();
+    pinRecusado = false; mostrarMsg();
+    render(); aquecerGPS(); enviarFila().then(sincronizarEstado);
   } catch (e) {
     store.del('sessao');
-    msg.textContent = e.message.startsWith('HTTP') || e.name === 'TypeError'
+    msg.textContent = e.message.startsWith('HTTP') || e.name === 'TypeError' || e.name === 'AbortError'
       ? 'Não foi possível falar com a planilha. Confira a internet e tente de novo.' : e.message;
     msg.classList.remove('hidden');
   } finally {
@@ -897,6 +1016,9 @@ $('formLogin').addEventListener('submit', async ev => {
 $('btnAcao').addEventListener('click', acaoPrincipal);
 document.querySelectorAll('.abas button').forEach(b => b.addEventListener('click', () => trocarAba(b.dataset.aba)));
 $('btnAtualizar').addEventListener('click', carregarHistorico);
+$('recTentar').addEventListener('click', tentarRecusados);
+$('recCopiar').addEventListener('click', copiarRecusados);
+$('recDescartar').addEventListener('click', descartarRecusados);
 $('detFechar').addEventListener('click', fecharDetalhe);
 $('detSalvar').addEventListener('click', salvarDetalhe);
 $('btnEditarCliente').addEventListener('click', () => {
@@ -920,7 +1042,10 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { esfriarGPS(); return; }
   aquecerGPS(); enviarFila().then(sincronizarEstado);
 });
-setInterval(() => { if (store.get('fila', []).length) enviarFila(); }, 30000);
+setInterval(() => { if (store.get('fila', []).length && !pinRecusado) enviarFila().then(sincronizarEstado); }, 30000);
+
+// Pede ao Android para não apagar os dados do app quando faltar espaço.
+if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
