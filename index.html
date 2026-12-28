@@ -102,6 +102,9 @@
   .msg { border-radius: 10px; padding: .8rem 1rem; margin-top: 1rem; font-size: .95rem; }
   .msg.aviso { background: var(--aviso-bg); }
   .msg.erro { background: var(--erro-bg); }
+  .versao { font-size: .8rem; color: var(--muted); }
+  .topo-dir { text-align: right; }
+  #login .versao { text-align: center; margin-top: 1.5rem; }
   .recusados { background: var(--erro-bg); border-radius: 10px; padding: .9rem 1rem; margin: 1rem 0; font-size: .95rem; }
   .recusados ul { margin: .5rem 0 .8rem; padding-left: 1.1rem; }
   .recusados li { margin-bottom: .4rem; overflow-wrap: anywhere; }
@@ -197,6 +200,7 @@
     <button class="btn" type="submit">Entrar</button>
     <div id="msgLogin" class="msg erro hidden" role="alert"></div>
   </form>
+  <p class="versao" data-versao></p>
 </main>
 
 <!-- APP -->
@@ -206,7 +210,10 @@
       <div class="quem" id="nomeVendedor"></div>
       <div class="sync" id="sync" aria-live="polite">Tudo enviado</div>
     </div>
-    <button class="link" id="btnSair" type="button">Trocar usuário</button>
+    <div class="topo-dir">
+      <button class="link" id="btnSair" type="button">Trocar usuário</button>
+      <div class="versao" data-versao></div>
+    </div>
   </div>
 
   <nav class="abas" role="tablist" aria-label="Seções">
@@ -283,6 +290,8 @@
 /* =========================================================
    CONFIGURAÇÃO — ajuste aqui
    ========================================================= */
+// Versão mostrada na tela. Ao publicar, mude aqui E no sw.js (CACHE), sempre com o mesmo número.
+const VERSAO = 'v12';
 const API_URL = 'https://script.google.com/macros/s/AKfycbyi0TwquWTikeXPNC8-9mxAJ1Xla22tHOUmujckcBHpk1ngVYbol1C9GV1aUEUeqqJ-/exec';
 
 // "nome" = cabeçalho da coluna na aba Registros. "Observacao" vai para a coluna Observacoes.
@@ -1049,6 +1058,7 @@ if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
+document.querySelectorAll('[data-versao]').forEach(e => { e.textContent = 'Versão ' + VERSAO.slice(1); });
 render();
 if (store.get('sessao')) { aquecerGPS(); enviarFila().then(sincronizarEstado); }
 </script>
